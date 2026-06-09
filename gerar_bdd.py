@@ -1,43 +1,65 @@
 import streamlit as st
-import whisper
 import requests
 import tempfile
 import os
 from datetime import datetime
 
-# ✅ PATH do ffmpeg (PASTA)
+# ✅ CONFIG STREAMLIT (PRECISA SER PRIMEIRO)
+st.set_page_config(page_title="BDD Generator IA", layout="centered")
+
+# ✅ PATH do ffmpeg (se usar whisper)
 os.environ["PATH"] += os.pathsep + r"C:\Users\lara.ayne.c.souza\AppData\Local\Microsoft\WinGet\Links"
 
 # ✅ Diretório de saída
 OUTPUT_DIR = "outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-st.set_page_config(page_title="BDD Generator IA", layout="centered")
+# =========================
+# 🔥 PRELOAD OLLAMA
+# =========================
+@st.cache_resource
+def preload_ollama(model="mistral:7b-instruct"):
+    try:
+        requests.post(
+            "http://localhost:11434/api/generate",
+            json={"model": model, "prompt": "", "keep_alive": "1h", "stream": False},
+            timeout=(10, 120)
+        )
+        return True
+    except Exception:
+        return False
 
+preload_ok = preload_ollama()
+
+if not preload_ok:
+    st.warning("⚠️ Não consegui pré-carregar o modelo (seguindo assim mesmo).")
+
+# =========================
+# 🎨 HEADER
+# =========================
 st.title("🤖 Gerador de BDD com IA")
-st.write("Upload de vídeo ou áudio → gera cenários BDD automaticamente")
+st.write("Gere cenários BDD automaticamente a partir de texto, áudio ou Playwright")
 
-# 🎯 Tipos de cenário
+# =========================
+# 🎯 TIPOS DE CENÁRIO
+# =========================
 tipos_cenario = st.multiselect(
     "Tipos de cenários:",
     ["Positivos", "Negativos", "Edge cases"],
     default=["Positivos"]
 )
 
-# 🎯 Cenários específicos
+# ✅ NOVO TOGGLE OUTLINE
+usar_outline = st.checkbox("🧪 Usar Scenario Outline", value=False)
+
 cenarios_especificos = st.text_area(
     "Cenários específicos (opcional):",
     placeholder="Ex: senha inválida, usuário bloqueado..."
 )
 
-# 🔊 Whisper
-@st.cache_resource
-def load_model():
-    return whisper.load_model("base")
-
-model = load_model()
-
-# 🧠 Regras dinâmicas
+# =========================
+# 🧠 REGRAS DINÂMICAS
+# =========================
 def montar_regras(tipos, especificos):
     regras = []
 
@@ -48,27 +70,44 @@ def montar_regras(tipos, especificos):
         regras.append("Inclua cenários negativos")
 
     if "Edge cases" in tipos:
-        regras.append("Inclua cenários de borda (edge cases)")
+        regras.append("Inclua cenários de borda")
 
     if especificos.strip():
-        regras.append(f"Crie cenários específicos para: {especificos}")
-        regras.append("Priorize esses cenários e evite exemplos genéricos")
+        regras.append(f"Cenários específicos: {especificos}")
 
     return "\n- ".join(regras)
 
-# 🤖 Gerar BDD
-def gerar_bdd(texto, tipos, especificos):
-    regras_dinamicas = montar_regras(tipos, especificos)
+# =========================
+# 🤖 GERAR BDD
+# =========================
+def gerar_bdd(conteudo, tipos, especificos, usar_outline, origem="texto"):
 
-    prompt = f"""
-Você é um QA especialista em BDD.
+    regras = montar_regras(tipos, especificos)
 
-IMPORTANTE:
-- NÃO repita o texto original
-- NÃO resuma
-- SUA RESPOSTA DEVE SER APENAS cenários BDD
-- Se não conseguir gerar BDD, diga: "ERRO"
+    if origem == "playwright":
+        contexto = "A entrada é um script Playwright."
+    else:
+        contexto = "A entrada é um texto descritivo."
 
+    # ✅ DEFINE FORMATO DINÂMICO
+    if usar_outline:
+        formato = """
+Formato obrigatório:
+- Use Scenario Outline
+- Inclua Examples com pelo menos 3 variações
+
+Feature: ...
+
+Scenario Outline: ...
+Given ...
+When ...
+Then ...
+
+Examples:
+| campo | valor |
+"""
+    else:
+        formato = """
 Formato obrigatório:
 Feature: ...
 
@@ -76,104 +115,132 @@ Scenario: ...
 Given ...
 When ...
 Then ...
+"""
 
-Regras:
+    prompt = f"""
+Você é um QA especialista em BDD.
+
+IMPORTANTE:
+- Gere APENAS Gherkin válido
+- NÃO explique nada
+- NÃO invente texto fora do padrão
+
+{formato}
+
+Regras obrigatórias:
+
+- Nunca use "Scenario: Background"
+- Sempre use "Background:" quando houver passos comuns
+
+- Background deve conter:
+  - Setup compartilhado
+  - Navegação inicial
+  - Pré-condições
+
+- Se múltiplos cenários começam com os mesmos passos:
+  → mover esses passos para Background
+
+- Não repetir passos do Background dentro dos cenários
+
+- Cenários devem conter apenas variações de comportamento
+
+- Use corretamente:
+  - Background
+  - Scenario
+  - Scenario Outline (quando aplicável)
+
+- Se houver dados variáveis:
+  → usar Scenario Outline + Examples
+
+Regras adicionais:
 - Português
-- {regras_dinamicas}
+- {regras}
 
-Texto:
-\"\"\"{texto}\"\"\"
+Contexto:
+{contexto}
+
+Entrada:
+\"\"\"{conteudo}\"\"\"
 """
 
     try:
         response = requests.post(
             "http://localhost:11434/api/generate",
             json={
-                "model": "mistral",
+                "model": "mistral:7b-instruct",
                 "prompt": prompt,
-                "stream": False
+                "keep_alive": "30m",
+                "stream": False,
+                "options": {
+                    "num_predict": 700,
+                    "temperature": 0.2
+                }
             },
-            timeout=300
+            timeout=(10, 900)
         )
 
+        response.raise_for_status()
         data = response.json()
 
-        if "response" in data:
-            return data["response"]
-        elif "error" in data:
-            return f"❌ Erro do Ollama: {data['error']}"
-        else:
-            return f"⚠️ Resposta inesperada:\n{data}"
-
-    except requests.exceptions.Timeout:
-        return "⏱️ Timeout — modelo demorou muito."
+        return data.get("response", "⚠️ Resposta inesperada")
 
     except Exception as e:
-        return f"❌ Erro ao conectar com Ollama: {e}"
+        return f"❌ Erro: {e}"
 
-# 📤 Upload
-uploaded_file = st.file_uploader(
-    "Envie um vídeo ou áudio",
-    type=["mp4", "mp3", "wav", "m4a"]
+# =========================
+# 💾 HELPERS
+# =========================
+def salvar_e_download(texto):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nome = f"bdd_{timestamp}.feature"
+    caminho = os.path.join(OUTPUT_DIR, nome)
+
+    with open(caminho, "w", encoding="utf-8") as f:
+        f.write(texto)
+
+    st.success(f"Salvo em: {caminho}")
+
+    st.download_button("⬇️ Baixar", texto, nome)
+
+# =========================
+# ✏️ EDITOR + GERAÇÃO
+# =========================
+def editor(origem):
+    if "conteudo" not in st.session_state:
+        st.info("Adicione conteúdo primeiro")
+        return
+
+    texto = st.text_area("✏️ Edite o conteúdo:", st.session_state["conteudo"])
+
+    if st.button("🧠 Gerar BDD"):
+        with st.spinner("Gerando..."):
+            bdd = gerar_bdd(texto, tipos_cenario, cenarios_especificos, usar_outline, origem)
+
+        st.code(bdd, language="gherkin")
+        salvar_e_download(bdd)
+
+# =========================
+# 📥 MODOS DE INPUT
+# =========================
+modo = st.radio(
+    "Entrada:",
+    ["Texto", "Arquivo .txt", "Playwright (.py)"]
 )
 
-if uploaded_file:
-    st.success("Arquivo enviado!")
+if modo == "Texto":
+    texto = st.text_area("Cole o conteúdo")
+    if texto:
+        st.session_state["conteudo"] = texto
+    editor("texto")
 
-    # 💾 salvar temporário
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(uploaded_file.read())
-        temp_path = tmp.name
+elif modo == "Arquivo .txt":
+    file = st.file_uploader("Envie .txt", type=["txt"])
+    if file:
+        st.session_state["conteudo"] = file.read().decode("utf-8")
+    editor("texto")
 
-    # 🚀 Etapa 1: transcrever
-    if st.button("🚀 Gerar transcrição"):
-        with st.spinner("🎤 Transcrevendo..."):
-            result = model.transcribe(temp_path)
-            st.session_state["texto"] = result["text"]
-
-    # 📝 Mostrar e editar transcrição
-    if "texto" in st.session_state:
-        st.subheader("📝 Texto transcrito")
-
-        texto_editavel = st.text_area(
-            "✏️ Edite a transcrição antes de gerar o BDD:",
-            value=st.session_state["texto"],
-            height=200
-        )
-
-        if texto_editavel != st.session_state["texto"]:
-            st.info("✏️ Você editou a transcrição — isso melhora a qualidade do BDD!")
-
-        # 🧠 Etapa 2: gerar BDD
-        if st.button("🧠 Gerar BDD"):
-            with st.spinner("🧠 Gerando BDD..."):
-                bdd = gerar_bdd(texto_editavel, tipos_cenario, cenarios_especificos)
-
-            if texto_editavel.strip() == bdd.strip():
-                st.error("❌ O modelo apenas repetiu a transcrição.")
-            else:
-                st.subheader("📄 Resultado")
-                st.code(bdd, language="gherkin")
-
-                # 🗂️ Nome arquivo
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                filename = f"bdd_{timestamp}.feature"
-                filepath = os.path.join(OUTPUT_DIR, filename)
-
-                # 💾 Salvar
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(bdd)
-
-                st.success(f"Salvo em: {filepath}")
-
-                # ⬇️ Download
-                st.download_button(
-                    "⬇️ Baixar arquivo",
-                    data=bdd,
-                    file_name=filename,
-                    mime="text/plain"
-                )
-
-    # 🧹 limpar temp
-    if os.path.exists(temp_path):
-        os.remove(temp_path)
+else:
+    file = st.file_uploader("Envie script Playwright", type=["py"])
+    if file:
+        st.session_state["conteudo"] = file.read().decode("utf-8")
+    editor("playwright")
